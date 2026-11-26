@@ -1,0 +1,279 @@
+CREATE TABLE jogadores (
+    id_jogador INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nickname VARCHAR(40) NOT NULL UNIQUE,
+    nome_completo VARCHAR(100) NOT NULL,
+    email VARCHAR(120) NOT NULL UNIQUE,
+    senha TEXT NOT NULL,
+    ativo BOOLEAN NOT NULL DEFAULT TRUE,
+    banido BOOLEAN NOT NULL DEFAULT FALSE,
+    CONSTRAINT chk_jogador_situacao
+        CHECK (NOT (ativo = TRUE AND banido = TRUE))
+);
+
+CREATE TABLE modalidades (
+    id_modalidade INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(60) NOT NULL UNIQUE,
+    categoria VARCHAR(40) NOT NULL,
+    CONSTRAINT chk_modalidade_nome CHECK (LENGTH(TRIM(nome)) >= 2)
+);
+
+CREATE TABLE torneios (
+    id_torneio INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(100) NOT NULL UNIQUE,
+    data_inicio DATE NOT NULL,
+    data_fim DATE NOT NULL,
+    id_modalidade INTEGER NOT NULL,
+    CONSTRAINT fk_torneio_modalidade
+        FOREIGN KEY (id_modalidade)
+        REFERENCES modalidades (id_modalidade),
+    CONSTRAINT chk_periodo_torneio CHECK (data_fim >= data_inicio)
+);
+
+CREATE TABLE partidas (
+    id_partida INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    titulo VARCHAR(120) NOT NULL,
+    data_agendamento TIMESTAMP NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'Agendada',
+    id_jogador_responsavel INTEGER NOT NULL,
+    id_torneio INTEGER NOT NULL,
+    data_criacao TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_partida_jogador
+        FOREIGN KEY (id_jogador_responsavel)
+        REFERENCES jogadores (id_jogador),
+    CONSTRAINT fk_partida_torneio
+        FOREIGN KEY (id_torneio)
+        REFERENCES torneios (id_torneio),
+    CONSTRAINT chk_status_partida
+        CHECK (status IN ('Agendada', 'Em andamento', 'Finalizada', 'Cancelada'))
+);
+
+CREATE TABLE historico_partidas (
+    id_historico INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_partida INTEGER NOT NULL,
+    acao VARCHAR(40) NOT NULL,
+    descricao TEXT NOT NULL,
+    data_evento TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_historico_partida
+        FOREIGN KEY (id_partida)
+        REFERENCES partidas (id_partida)
+        ON DELETE CASCADE
+);
+
+-- 2. FUNÇÃO E TRIGGER DE VALIDAÇÃO DA PARTIDA (PL/pgSQL)
+-- A função executada antes do INSERT valida o jogador responsável
+-- e preenche automaticamente a data de criação.
+
+CREATE OR REPLACE FUNCTION fn_validar_partida()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_ativo BOOLEAN;
+    v_banido BOOLEAN;
+BEGIN
+    SELECT j.ativo, j.banido
+      INTO v_ativo, v_banido
+      FROM jogadores AS j
+     WHERE j.id_jogador = NEW.id_jogador_responsavel;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION
+            'Jogador responsável % não foi encontrado.',
+            NEW.id_jogador_responsavel;
+    END IF;
+
+    IF v_ativo = FALSE OR v_banido = TRUE THEN
+        RAISE EXCEPTION
+            'A partida não pode ser cadastrada: o jogador está inativo ou banido.';
+    END IF;
+
+    NEW.data_criacao := CURRENT_TIMESTAMP;
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_validar_partida ON partidas;
+
+CREATE TRIGGER trg_validar_partida
+BEFORE INSERT ON partidas
+FOR EACH ROW
+EXECUTE FUNCTION fn_validar_partida();
+
+-- 3. TRIGGER PARA REGISTRAR AUTOMATICAMENTE O HISTÓRICO
+-- É AFTER INSERT porque a partida precisa existir antes de receber
+-- um registro relacionado na tabela historico_partidas.
+
+CREATE OR REPLACE FUNCTION fn_registrar_historico_partida()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO historico_partidas
+        (id_partida, acao, descricao, data_evento)
+    VALUES
+        (
+            NEW.id_partida,
+            'CRIACAO',
+            'Partida cadastrada no sistema.',
+            CURRENT_TIMESTAMP
+        );
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_registrar_historico ON partidas;
+
+CREATE TRIGGER trg_registrar_historico
+AFTER INSERT ON partidas
+FOR EACH ROW
+EXECUTE FUNCTION fn_registrar_historico_partida();
+
+-- 4. FUNÇÃO DE CONSULTA DE JOGADORES
+-- Pesquisa por parte do nickname ou do e-mail, sem diferenciar
+-- letras maiúsculas e minúsculas.
+
+CREATE OR REPLACE FUNCTION fn_buscar_jogadores(p_termo TEXT)
+RETURNS TABLE (
+    id_jogador INTEGER,
+    nickname VARCHAR(40),
+    email VARCHAR(120),
+    ativo BOOLEAN,
+    banido BOOLEAN
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RETURN QUERY
+    SELECT j.id_jogador, j.nickname, j.email, j.ativo, j.banido
+      FROM jogadores AS j
+     WHERE j.nickname ILIKE '%' || COALESCE(p_termo, '') || '%'
+        OR j.email ILIKE '%' || COALESCE(p_termo, '') || '%'
+     ORDER BY j.nickname;
+END;
+$$;
+
+-- 5. INSERÇÃO DA MASSA DE DADOS (DML)
+-- São inseridos pelo menos 3 registros em cada tabela.
+-- Os INSERTs de partidas gerarão automaticamente 3 registros
+-- na tabela historico_partidas por meio do trigger AFTER INSERT.
+
+INSERT INTO modalidades (nome, categoria) VALUES
+    ('League of Legends', 'MOBA'),
+    ('Counter-Strike 2', 'FPS'),
+    ('Valorant', 'FPS');
+
+INSERT INTO jogadores
+    (nickname, nome_completo, email, senha, ativo, banido)
+VALUES
+    ('ShadowBR', 'Lucas Almeida', 'lucas@email.com', 'senha123', TRUE, FALSE),
+    ('NinaGame', 'Marina Costa', 'marina@email.com', 'nina456', TRUE, FALSE),
+    ('RexPlayer', 'Rafael Santos', 'rafael@email.com', 'rex789', TRUE, FALSE);
+
+INSERT INTO torneios (nome, data_inicio, data_fim, id_modalidade) VALUES
+    (
+        'Copa Arena LoL',
+        DATE '2026-12-01',
+        DATE '2026-12-10',
+        (SELECT id_modalidade FROM modalidades WHERE nome = 'League of Legends')
+    ),
+    (
+        'Desafio CS2',
+        DATE '2026-12-05',
+        DATE '2026-12-15',
+        (SELECT id_modalidade FROM modalidades WHERE nome = 'Counter-Strike 2')
+    ),
+    (
+        'Valorant Masters Brasil',
+        DATE '2026-12-08',
+        DATE '2026-12-20',
+        (SELECT id_modalidade FROM modalidades WHERE nome = 'Valorant')
+    );
+
+INSERT INTO partidas
+    (titulo, data_agendamento, status, id_jogador_responsavel, id_torneio)
+VALUES
+    (
+        'ShadowBR x Equipe Azul',
+        TIMESTAMP '2026-12-02 14:00:00',
+        'Agendada',
+        (SELECT id_jogador FROM jogadores WHERE nickname = 'ShadowBR'),
+        (SELECT id_torneio FROM torneios WHERE nome = 'Copa Arena LoL')
+    ),
+    (
+        'NinaGame x Time Fênix',
+        TIMESTAMP '2026-12-06 16:30:00',
+        'Agendada',
+        (SELECT id_jogador FROM jogadores WHERE nickname = 'NinaGame'),
+        (SELECT id_torneio FROM torneios WHERE nome = 'Desafio CS2')
+    ),
+    (
+        'RexPlayer x Os Invictos',
+        TIMESTAMP '2026-12-09 19:00:00',
+        'Agendada',
+        (SELECT id_jogador FROM jogadores WHERE nickname = 'RexPlayer'),
+        (SELECT id_torneio FROM torneios WHERE nome = 'Valorant Masters Brasil')
+    );
+
+-- 6. VIEW DO PAINEL PRINCIPAL
+
+CREATE OR REPLACE VIEW vw_painel_principal AS
+SELECT
+    j.nickname AS nickname_jogador,
+    p.titulo AS titulo_partida,
+    m.categoria AS modalidade,
+    p.data_agendamento AS data_partida,
+    p.status AS status_disputa
+FROM partidas AS p
+INNER JOIN jogadores AS j
+    ON j.id_jogador = p.id_jogador_responsavel
+INNER JOIN torneios AS t
+    ON t.id_torneio = p.id_torneio
+INNER JOIN modalidades AS m
+    ON m.id_modalidade = t.id_modalidade;
+
+-- 7. VIEW DO CRONOGRAMA DE PARTIDAS
+-- A ordenação é da data mais próxima para a mais distante.
+-- A consulta da view também pode usar ORDER BY para garantir
+-- a ordenação no resultado solicitado.
+
+CREATE OR REPLACE VIEW vw_cronograma_partidas AS
+SELECT
+    p.id_partida,
+    p.titulo AS titulo_partida,
+    p.data_agendamento,
+    p.status,
+    (p.data_agendamento::DATE - CURRENT_DATE) AS dias_restantes,
+    j.nickname AS nickname_responsavel
+FROM partidas AS p
+INNER JOIN jogadores AS j
+    ON j.id_jogador = p.id_jogador_responsavel
+ORDER BY p.data_agendamento ASC, p.id_partida ASC;
+
+-- 8. CONSULTAS PARA TESTAR O SISTEMA
+
+-- Exibir o painel principal:
+SELECT * FROM vw_painel_principal;
+
+-- Exibir o cronograma em ordem de agendamento:
+SELECT * FROM vw_cronograma_partidas
+ORDER BY data_agendamento ASC, id_partida ASC;
+
+-- Buscar jogadores por nickname ou e-mail:
+SELECT * FROM fn_buscar_jogadores('nina');
+
+-- Consultar o histórico gerado automaticamente:
+SELECT * FROM historico_partidas
+ORDER BY data_evento, id_historico;
+
+-- Verificar a quantidade de registros de cada tabela:
+SELECT 'jogadores' AS tabela, COUNT(*) AS quantidade FROM jogadores
+UNION ALL
+SELECT 'modalidades', COUNT(*) FROM modalidades
+UNION ALL
+SELECT 'torneios', COUNT(*) FROM torneios
+UNION ALL
+SELECT 'partidas', COUNT(*) FROM partidas
+UNION ALL
+SELECT 'historico_partidas', COUNT(*) FROM historico_partidas;
